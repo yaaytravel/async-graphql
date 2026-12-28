@@ -14,9 +14,10 @@ use crate::{
     static_desc,
     utils::{
         GeneratorResult, extract_input_args, gen_deprecation, gen_directive_calls,
-        gen_erased_container, gen_resolve_field_value, generate_default, generate_guards,
-        get_cfg_attrs, get_crate_path, get_rustdoc, get_type_path_and_name, is_trait_object,
-        parse_complexity_expr, parse_graphql_attrs, remove_graphql_attrs, visible_fn,
+        gen_erased_container, gen_no_such_field, gen_resolve_field_value, generate_default,
+        generate_guards, get_cfg_attrs, get_crate_path, get_rustdoc, get_type_path_and_name,
+        is_trait_object, parse_complexity_expr, parse_graphql_attrs, remove_graphql_attrs,
+        visible_fn,
     },
     validators::Validators,
 };
@@ -84,6 +85,7 @@ pub fn generate(
 
     let mut flattened_resolvers = Vec::new();
     let mut resolvers = Vec::new();
+    let mut boxed_resolvers = Vec::new();
     let mut schema_fields = Vec::new();
     let mut find_entities = Vec::new();
     let mut add_keys = Vec::new();
@@ -161,7 +163,8 @@ pub fn generate(
                             .into_iter(),
                     );
 
-                    // The base method returns a plain value or a `Result`, as written.
+                    // The base method returns a plain value or a `Result`, as
+                    // written.
                     let base_value = quote! {{
                         use #crate_name::resolver_utils::{FieldReturnResult as _, FieldReturnValue as _};
                         let value = #self_ty::#base_function_name(&self, #other_atts).await;
@@ -276,8 +279,9 @@ pub fn generate(
                 );
 
                 let field_ident = &method.sig.ident;
-                // A method returning a plain value is called as written and its value
-                // wrapped here, rather than rewriting its body into a nested async block.
+                // A method returning a plain value is called as written and its
+                // value wrapped here, rather than rewriting its body into a
+                // nested async block.
                 let do_find = match &ty {
                     OutputType::Value(_) => quote! {
                         ::std::result::Result::Ok::<_, #crate_name::ServerError>(
@@ -783,13 +787,21 @@ pub fn generate(
                     }
                 };
 
+                let resolve = quote! {
+                    #(#extract_params)*
+                    #guard
+                    #resolve_body
+                };
+                boxed_resolvers.push(quote! {
+                    #(#cfg_attrs)*
+                    #field_name => ::std::boxed::Box::pin(async move {
+                        let ctx = &ctx;
+                        #resolve
+                    }),
+                });
                 resolvers.push(quote! {
                     #(#cfg_attrs)*
-                    #field_name => {
-                        #(#extract_params)*
-                        #guard
-                        #resolve_body
-                    }
+                    #field_name => { #resolve }
                 });
             }
 
@@ -926,6 +938,7 @@ pub fn generate(
     let object_builder_concretes = object_builder_base;
 
     let resolve_field_resolver_match = generate_field_match(resolvers)?;
+    let no_such_field = gen_no_such_field(&flattened_resolvers);
 
     // A trait object's lifetime defaults differ between `impl dyn Trait` and
     // `&'a dyn Trait`, so those keep the generic resolution path.
@@ -1014,20 +1027,18 @@ pub fn generate(
                 impl #impl_generics #crate_name::resolver_utils::ContainerType for #self_ty #where_clause {
                     #collect_erased
 
-                    // One boxed async block resolves every field. The erased
-                    // container boxes fields through `resolve_field_boxed`, so
-                    // generating it here avoids a second state machine per type
-                    // that would only box this one.
+                    // Each field boxes a future of its own. One async block for all of
+                    // them would be as large as the largest field's, and a list keeps
+                    // one per object while it waits.
                     fn resolve_field_boxed<'__field>(
                         &'__field self,
                         ctx: #crate_name::Context<'__field>,
                     ) -> #crate_name::resolver_utils::BoxFieldResult<'__field> {
-                        ::std::boxed::Box::pin(async move {
-                            let ctx = &ctx;
-                            #resolve_field_resolver_match
-                            #(#flattened_resolvers)*
-                            ::std::result::Result::Ok(::std::option::Option::None)
-                        })
+                        let item = ctx.item;
+                        match item.node.name.node.as_str() {
+                            #(#boxed_resolvers)*
+                            _ => #no_such_field,
+                        }
                     }
 
                     fn resolve_field<'__field>(

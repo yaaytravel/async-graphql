@@ -14,9 +14,9 @@ use crate::{
     static_desc,
     utils::{
         GeneratorResult, extract_input_args, gen_deprecation, gen_directive_calls,
-        gen_resolve_field_value, generate_default, generate_guards, get_cfg_attrs, get_crate_path,
-        get_rustdoc, get_type_path_and_name, parse_complexity_expr, parse_graphql_attrs,
-        remove_graphql_attrs, visible_fn,
+        gen_no_such_field, gen_resolve_field_value, generate_default, generate_guards,
+        get_cfg_attrs, get_crate_path, get_rustdoc, get_type_path_and_name, parse_complexity_expr,
+        parse_graphql_attrs, remove_graphql_attrs, visible_fn,
     },
 };
 
@@ -30,6 +30,7 @@ pub fn generate(
     let where_clause = &item_impl.generics.where_clause;
 
     let mut resolvers = Vec::new();
+    let mut flattened_resolvers = Vec::new();
     let mut batch_fields = Vec::new();
     let mut batch_resolvers = Vec::new();
     let mut schema_fields = Vec::new();
@@ -97,7 +98,8 @@ pub fn generate(
                             .into_iter(),
                     );
 
-                    // The base method returns a plain value or a `Result`, as written.
+                    // The base method returns a plain value or a `Result`, as
+                    // written.
                     let base_value = quote! {{
                         use #crate_name::resolver_utils::{FieldReturnResult as _, FieldReturnValue as _};
                         let value = #self_ty::#base_function_name(&self, #other_atts).await;
@@ -182,7 +184,7 @@ pub fn generate(
                         }
                     }
                 };
-                resolvers.push(flattened_resolver);
+                flattened_resolvers.push(flattened_resolver);
 
                 remove_graphql_attrs(&mut method.attrs);
                 continue;
@@ -573,8 +575,9 @@ pub fn generate(
             });
 
             let field_ident = &method.sig.ident;
-            // A method returning a plain value is called as written and its value wrapped
-            // here, rather than rewriting its body into a nested async block.
+            // A method returning a plain value is called as written and its
+            // value wrapped here, rather than rewriting its body into a nested
+            // async block.
             let batch_call = |objects: proc_macro2::TokenStream| {
                 let call = quote!(Self::#field_ident(#objects, ctx, #(#use_params),*).await);
                 match &ty {
@@ -676,9 +679,10 @@ pub fn generate(
 
             resolvers.push(quote! {
                 #(#cfg_attrs)*
-                if ctx.item.node.name.node == #field_name {
+                #field_name => ::std::boxed::Box::pin(async move {
+                    let ctx = &ctx;
                     #resolve_block
-                }
+                }),
             });
 
             remove_graphql_attrs(&mut method.attrs);
@@ -721,6 +725,8 @@ pub fn generate(
         }
     });
 
+    let no_such_field = gen_no_such_field(&flattened_resolvers);
+
     let expanded = quote! {
         #item_impl
 
@@ -730,9 +736,18 @@ pub fn generate(
 
             #batch
 
-            async fn resolve_field(&self, ctx: &#crate_name::Context<'_>) -> #crate_name::ServerResult<::std::option::Option<#crate_name::Value>> {
-                #(#resolvers)*
-                ::std::result::Result::Ok(::std::option::Option::None)
+            // Each field boxes a future of its own. One async block for all of
+            // them would be as large as the largest field's, and a list keeps
+            // one per object while it waits.
+            fn resolve_field_boxed<'__field>(
+                &'__field self,
+                ctx: #crate_name::Context<'__field>,
+            ) -> #crate_name::resolver_utils::BoxFieldResult<'__field> {
+                let item = ctx.item;
+                match item.node.name.node.as_str() {
+                    #(#resolvers)*
+                    _ => #no_such_field,
+                }
             }
         }
     };
