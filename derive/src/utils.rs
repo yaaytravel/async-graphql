@@ -416,8 +416,25 @@ pub fn gen_resolve_field_value(
     }
 }
 
-/// Generates an `ErasedContainer` impl for `&Self` with an `ErasedRoot` impl for
-/// `Self`, the `OutputType::resolve`
+/// The boxed future for a field that is none of the type's own: it asks the
+/// flattened objects, when there are any.
+pub fn gen_no_such_field(flattened_resolvers: &[TokenStream]) -> TokenStream {
+    if flattened_resolvers.is_empty() {
+        return quote!(::std::boxed::Box::pin(::std::future::ready(
+            ::std::result::Result::Ok(::std::option::Option::None)
+        )));
+    }
+    quote! {
+        ::std::boxed::Box::pin(async move {
+            let ctx = &ctx;
+            #(#flattened_resolvers)*
+            ::std::result::Result::Ok(::std::option::Option::None)
+        })
+    }
+}
+
+/// Generates an `ErasedContainer` impl for `&Self` with an `ErasedRoot` impl
+/// for `Self`, the `OutputType::resolve`
 /// body that resolves through it, and a `ContainerType::collect_all_fields`
 /// that collects through it rather than through the generic default.
 ///

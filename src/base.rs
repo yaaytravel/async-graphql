@@ -13,7 +13,7 @@ use crate::{
     JsonWriter, Positioned, QueryPathNode, Result, ServerError, ServerResult, Value,
     parser::types::Field,
     registry::{self, Registry},
-    resolver_utils::{BoxColumn, Rows, WriteScope},
+    resolver_utils::{BoxColumn, BoxFieldResult, Rows, WriteScope},
 };
 
 #[doc(hidden)]
@@ -407,10 +407,9 @@ pub trait ComplexObject {
     const FIELD_LIST: registry::FieldList =
         registry::FieldList::Code(<Self as ComplexObject>::fields);
 
-    fn resolve_field(
-        &self,
-        ctx: &Context<'_>,
-    ) -> impl Future<Output = ServerResult<Option<Value>>> + Send;
+    /// Resolves a field into a boxed future that owns its context, or into one
+    /// that gives `None` when there is no such field.
+    fn resolve_field_boxed<'a>(&'a self, ctx: Context<'a>) -> BoxFieldResult<'a>;
 
     /// The fields with a `#[graphql(batch)]` resolver.
     #[doc(hidden)]

@@ -12,7 +12,7 @@ use crate::{
     static_desc,
     utils::{
         GeneratorResult, gen_deprecation, gen_directive_calls, gen_erased_container,
-        gen_resolve_field_value, generate_guards, get_crate_path, get_rustdoc,
+        gen_no_such_field, gen_resolve_field_value, generate_guards, get_crate_path, get_rustdoc,
         parse_complexity_expr, visible_fn,
     },
 };
@@ -582,7 +582,7 @@ pub fn generate(object_args: &args::SimpleObject) -> GeneratorResult<TokenStream
             fields.extend(<Self as #crate_name::ComplexObject>::fields(registry));
         };
         complex_resolver = quote! {
-            if let Some(value) = <Self as #crate_name::ComplexObject>::resolve_field(self, ctx).await? {
+            if let Some(value) = <Self as #crate_name::ComplexObject>::resolve_field_boxed(self, ::std::clone::Clone::clone(ctx)).await? {
                 return Ok(Some(value));
             }
         };
@@ -676,19 +676,14 @@ pub fn generate(object_args: &args::SimpleObject) -> GeneratorResult<TokenStream
     // Fields resolve through `resolve_field_boxed`, a plain function returning
     // each field's boxed future, rather than through one `async fn` per type
     // holding every field's future in its state machine.
-    let fallback = if flattened_resolvers.is_empty() && !object_args.complex {
-        quote!(::std::boxed::Box::pin(::std::future::ready(
-            ::std::result::Result::Ok(::std::option::Option::None)
-        )))
+    let fallback = if flattened_resolvers.is_empty() && object_args.complex {
+        quote!(<Self as #crate_name::ComplexObject>::resolve_field_boxed(self, ctx))
     } else {
-        quote! {
-            ::std::boxed::Box::pin(async move {
-                let ctx = &ctx;
-                #(#flattened_resolvers)*
-                #complex_resolver
-                ::std::result::Result::Ok(::std::option::Option::None)
-            })
+        let mut others = flattened_resolvers.clone();
+        if object_args.complex {
+            others.push(complex_resolver.clone());
         }
+        gen_no_such_field(&others)
     };
     // Only hooks and code outside the executor call `resolve_field` itself.
     let resolve_field_from_boxed = quote! {
